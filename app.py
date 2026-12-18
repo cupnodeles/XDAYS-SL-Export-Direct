@@ -100,6 +100,37 @@ PL_XDAYS_STATUS_TO_REMOVE = [
     "ptp - self cured",
 ]
 
+# ── VISMIN filter rules (optional, case-insensitive) ────────────────────────
+# Remark rows are dropped when the text *contains* a listed phrase. Remark By
+# rows are dropped on an exact whole-cell match. The Status rule is scoped to
+# Predictive Remark Type rows only: blank statuses and NEG VIA CALL statuses
+# other than the 3 kept values are dropped; non-Predictive rows pass the
+# Status stage untouched. Emoji are stripped from the Remark column only.
+VISMIN_REMARK_PHRASES_TO_REMOVE = [
+    "sub special status change",
+    "updates when case reassign to another collector",
+    "system auto update remarks for pd",
+]
+VISMIN_REMARK_BY_TO_REMOVE = {
+    "fcburi",
+    "genefel",
+    "sheena",
+    "rradaya",
+    "nvbenitez",
+    "cnocon",
+    "rcarela",
+    "system",
+    "jngallardo",
+    "rmmaynigo",
+    "zmontano",
+}
+VISMIN_STATUS_RULE_REMARK_TYPE = "predictive"
+VISMIN_NEG_KEEP_CONTAINS = [
+    "neg via call - moved out (mo)",
+    "neg via call - no longer connected (nlc)",
+    "neg via call - no such person (nsp)",
+]
+
 EXCEL_EPOCH = date(1899, 12, 30)
 
 
@@ -461,16 +492,79 @@ def pl_xdays_status_should_remove(val):
     return text in PL_XDAYS_STATUS_TO_REMOVE
 
 
+# ── VISMIN helpers (emoji + filter matching) ─────────────────────────────────
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"  # pictographs, emoticons, transport, supplemental
+    "\u2600-\u26FF"          # misc symbols (sun, star, phone, ...)
+    "\u2700-\u27BF"          # dingbats (check marks, crosses, ...)
+    "\u2300-\u23FF"          # misc technical (hourglass, watch, ...)
+    "\u2B00-\u2BFF"          # arrows/stars supplement
+    "\uFE00-\uFE0F"          # variation selectors
+    "\u200D"                 # zero-width joiner
+    "]+"
+)
+
+
+def strip_emojis(text):
+    """Remove emoji/pictograph characters from a string.
+
+    Leftover double spaces left by removal are collapsed and the result
+    trimmed; text without emoji is returned unchanged. Non-strings pass
+    through untouched.
+    """
+    if not isinstance(text, str) or text == "":
+        return text
+    cleaned = _EMOJI_RE.sub("", text)
+    if cleaned == text:
+        return text
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def vismin_remark_phrase_should_remove(val):
+    """Drop a row when its Remark contains a VISMIN phrase."""
+    text = _norm_text(val)
+    if text == "":
+        return False
+    return any(phrase in text for phrase in VISMIN_REMARK_PHRASES_TO_REMOVE)
+
+
+def vismin_remark_by_should_remove(val):
+    """Drop a row when its Remark By exactly matches a VISMIN entry."""
+    return _norm_text(val) in VISMIN_REMARK_BY_TO_REMOVE
+
+
+def vismin_status_should_remove(remark_type_val, status_val):
+    """Drop a Predictive row with blank or non-kept NEG VIA CALL Status.
+
+    Applies only when Remark Type contains "predictive" (case-insensitive);
+    non-Predictive rows are always kept by this stage.
+    """
+    if VISMIN_STATUS_RULE_REMARK_TYPE not in _norm_text(remark_type_val):
+        return False
+    text = _norm_text(status_val)
+    if text in ("", "(blanks)"):
+        return True
+    if "neg via call" in text:
+        return not any(keep in text for keep in VISMIN_NEG_KEEP_CONTAINS)
+    return False
+
+
 # ── Core conversion ──────────────────────────────────────────────────────────
-def convert_export_direct(df_raw, date_order="dmy", apply_pl_xdays_filter=False):
+def convert_export_direct(
+    df_raw, date_order="dmy", apply_pl_xdays_filter=False, apply_vismin_filter=False
+):
     """Standardize any-header input into the 51-header DRR.
 
     When `apply_pl_xdays_filter` is True, rows matching the PL XDAYS Remark
-    or Status rules are dropped and a per-reason breakdown is returned in
-    the report. Otherwise the output is standardize-only (no row removal).
+    or Status rules are dropped. When `apply_vismin_filter` is True, emoji
+    are stripped from the Remark column and rows matching the VISMIN Remark
+    phrase / Remark By / scoped-Status rules are dropped. Both filters can
+    combine; each returns a per-reason breakdown in the report. Mojibake
+    repair always runs. Otherwise the output is standardize-only.
 
     Returns (df_out, report) where report holds mapped/dropped lists,
-    padded/ambiguous counts, samples and the PL XDAYS removal breakdown.
+    padded/ambiguous counts, samples and the filter removal breakdowns.
     """
     standard_to_input, dropped, mapped = build_header_map(list(df_raw.columns))
 
@@ -561,6 +655,25 @@ def convert_export_direct(df_raw, date_order="dmy", apply_pl_xdays_filter=False)
 
     df_out = pd.DataFrame(out_rows, columns=EXPECTED_HEADERS)
 
+    # VISMIN emoji cleaning: Remark column only, after mojibake repair,
+    # before any filter stage (matches the per-row loop ordering).
+    emoji_cleaned_count = 0
+    emoji_cleaned_samples = []
+    if apply_vismin_filter and len(df_out) > 0 and "Remark" in df_out.columns:
+        remark_col = EXPECTED_HEADERS.index("Remark")
+        for pos, before in enumerate(df_out["Remark"].tolist()):
+            if not isinstance(before, str):
+                continue
+            after = strip_emojis(before)
+            if after != before:
+                df_out.iat[pos, remark_col] = after
+                emoji_cleaned_count += 1
+                if len(emoji_cleaned_samples) < 100:
+                    emoji_cleaned_samples.append(
+                        {"row": pos + 2, "column": "Remark",
+                         "before": before, "after": after}
+                    )
+
     remark_removed = 0
     status_removed = 0
     status_breakdown = {}
@@ -578,6 +691,35 @@ def convert_export_direct(df_raw, date_order="dmy", apply_pl_xdays_filter=False)
                 status_breakdown[label] = status_breakdown.get(label, 0) + 1
             status_removed = int(status_mask.sum())
             df_out = df_out[~status_mask].copy()
+
+    vismin_remark_removed = 0
+    vismin_remark_by_removed = 0
+    vismin_status_removed = 0
+    vismin_status_breakdown = {}
+    if apply_vismin_filter and len(df_out) > 0:
+        if "Remark" in df_out.columns:
+            mask = df_out["Remark"].apply(vismin_remark_phrase_should_remove)
+            vismin_remark_removed = int(mask.sum())
+            df_out = df_out[~mask].copy()
+
+        if "Remark By" in df_out.columns:
+            mask = df_out["Remark By"].apply(vismin_remark_by_should_remove)
+            vismin_remark_by_removed = int(mask.sum())
+            df_out = df_out[~mask].copy()
+
+        if "Remark Type" in df_out.columns and "Status" in df_out.columns:
+            mask = df_out.apply(
+                lambda r: vismin_status_should_remove(r["Remark Type"], r["Status"]),
+                axis=1,
+            )
+            status_keys = df_out["Status"].apply(_norm_text)
+            for key in status_keys[mask]:
+                label = key if key != "" else "(blanks)"
+                vismin_status_breakdown[label] = (
+                    vismin_status_breakdown.get(label, 0) + 1
+                )
+            vismin_status_removed = int(mask.sum())
+            df_out = df_out[~mask].copy()
 
     df_out = df_out.reset_index(drop=True)
 
@@ -597,6 +739,21 @@ def convert_export_direct(df_raw, date_order="dmy", apply_pl_xdays_filter=False)
         "status_removed": status_removed,
         "status_breakdown": status_breakdown,
         "rows_removed_total": remark_removed + status_removed,
+        "vismin_filter_applied": bool(apply_vismin_filter),
+        "emoji_cleaned_count": emoji_cleaned_count,
+        "emoji_cleaned_samples": emoji_cleaned_samples,
+        "vismin_remark_removed": vismin_remark_removed,
+        "vismin_remark_by_removed": vismin_remark_by_removed,
+        "vismin_status_removed": vismin_status_removed,
+        "vismin_status_breakdown": vismin_status_breakdown,
+        "vismin_rows_removed_total": (
+            vismin_remark_removed + vismin_remark_by_removed + vismin_status_removed
+        ),
+        "rows_removed_total_all": (
+            remark_removed + status_removed
+            + vismin_remark_removed + vismin_remark_by_removed
+            + vismin_status_removed
+        ),
     }
     return df_out, report
 
@@ -754,6 +911,37 @@ with st.expander("PL XDAYS Filter — rules"):
         "**Status** — row is removed when it is blank or exactly:"
         f"\n{', '.join(f'`{s}`' for s in PL_XDAYS_STATUS_TO_REMOVE)}"
     )
+
+# ── VISMIN Filter (set before uploading) ────────────────────────────────────
+apply_vismin = st.checkbox(
+    "Apply VISMIN Filter",
+    value=False,
+    help=(
+        "Optional. Strips emoji from the Remark column and removes VISMIN "
+        "rows. Mojibake repair still runs. Leave off for standardize-only."
+    ),
+)
+with st.expander("VISMIN Filter — rules"):
+    st.markdown(
+        "**Emoji** — stripped from the `Remark` column only (`Debtor` and "
+        "all other columns keep emoji untouched)."
+    )
+    st.markdown(
+        "**Remark** — row is removed when it contains any of:"
+        f"\n{', '.join(f'`{p}`' for p in VISMIN_REMARK_PHRASES_TO_REMOVE)}"
+    )
+    st.markdown(
+        "**Remark By** — row is removed when it exactly matches any of:"
+        f"\n{', '.join(f'`{s}`' for s in sorted(VISMIN_REMARK_BY_TO_REMOVE))}"
+    )
+    st.markdown(
+        "**Status (Predictive rows only)** — when Remark Type contains "
+        f"`{VISMIN_STATUS_RULE_REMARK_TYPE}`, row is removed when Status is "
+        "blank or a NEG VIA CALL other than:"
+        f"\n{', '.join(f'`{s}`' for s in VISMIN_NEG_KEEP_CONTAINS)}"
+        "\nNon-Predictive rows are not removed by this Status rule, and all "
+        "Remark Types are otherwise retained."
+    )
 st.markdown("---")
 
 uploaded_file = st.file_uploader(
@@ -813,17 +1001,24 @@ if uploaded_file:
 
         # ── 4. Convert ───────────────────────────────────────────────────────
         st.subheader("Step 3 — Standardize")
-        st.caption(f"PL XDAYS Filter: {'ON' if apply_pl_xdays else 'OFF'}")
+        st.caption(
+            f"PL XDAYS Filter: {'ON' if apply_pl_xdays else 'OFF'} | "
+            f"VISMIN Filter: {'ON' if apply_vismin else 'OFF'}"
+        )
         with st.spinner("Converting..."):
-            df_out, report = convert_export_direct(df_raw, date_order, apply_pl_xdays)
+            df_out, report = convert_export_direct(
+                df_raw, date_order, apply_pl_xdays, apply_vismin
+            )
 
         st.success("✅ Standardization complete.")
-        m1, m2, m3, m4, m5 = st.columns(5)
+        m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
         m1.metric("Final Rows", f"{report['rows_out']:,}")
         m2.metric("Garbled fixed", f"{report.get('mojibake_count', 0):,}")
         m3.metric("Account No. padded", f"{report['padded_count']:,}")
         m4.metric("Ambiguous dates", f"{report['ambiguous_count']:,}")
         m5.metric("Rows removed (PL XDAYS)", f"{report.get('rows_removed_total', 0):,}")
+        m6.metric("Rows removed (VISMIN)", f"{report.get('vismin_rows_removed_total', 0):,}")
+        m7.metric("Emojis cleaned (Remark)", f"{report.get('emoji_cleaned_count', 0):,}")
         if report["padded_samples"]:
             first = report["padded_samples"][0]
             st.caption(
@@ -856,6 +1051,45 @@ if uploaded_file:
             )
         else:
             st.caption("PL XDAYS Filter is off — no rows were removed.")
+
+        # ── 4a-bis. VISMIN removal breakdown ─────────────────────────────
+        if report.get("vismin_filter_applied"):
+            st.subheader("VISMIN Filter — Removed Rows")
+            breakdown_rows = [
+                {"reason": "Remark", "rule": "matches VISMIN_REMARK_PHRASES_TO_REMOVE",
+                 "removed": report.get("vismin_remark_removed", 0)},
+                {"reason": "Remark By", "rule": "matches VISMIN_REMARK_BY_TO_REMOVE",
+                 "removed": report.get("vismin_remark_by_removed", 0)},
+            ]
+            status_entries = sorted(
+                report.get("vismin_status_breakdown", {}).items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+            if status_entries:
+                for status, count in status_entries:
+                    breakdown_rows.append(
+                        {"reason": "Status (Predictive rows only)",
+                         "rule": status, "removed": count}
+                    )
+            else:
+                breakdown_rows.append(
+                    {"reason": "Status (Predictive rows only)",
+                     "rule": "(blank / other NEG VIA CALL)", "removed": 0}
+                )
+            st.dataframe(
+                pd.DataFrame(breakdown_rows)[["reason", "rule", "removed"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.caption(
+                f"{report.get('vismin_rows_removed_total', 0):,} row(s) removed by VISMIN "
+                f"({report.get('vismin_remark_removed', 0):,} by Remark, "
+                f"{report.get('vismin_remark_by_removed', 0):,} by Remark By, "
+                f"{report.get('vismin_status_removed', 0):,} by Status on Predictive rows). "
+                f"{report.get('emoji_cleaned_count', 0):,} Remark cell(s) cleaned of emoji."
+            )
+        else:
+            st.caption("VISMIN Filter is off — no rows were removed by VISMIN, emoji untouched.")
 
         # ── 4b. Garbled characters before/after ──────────────────────────
         mojibake_samples = report.get("mojibake_samples", [])
