@@ -105,7 +105,8 @@ PL_XDAYS_STATUS_TO_REMOVE = [
 # rows are dropped on an exact whole-cell match. The Status rule is scoped to
 # Predictive Remark Type rows only: blank statuses and NEG VIA CALL statuses
 # other than the 3 kept values are dropped; non-Predictive rows pass the
-# Status stage untouched. Emoji are stripped from the Remark column only.
+# Status stage untouched. (Emoji are stripped from the Remark column on
+# every run — see convert_export_direct — not only under VISMIN.)
 VISMIN_REMARK_PHRASES_TO_REMOVE = [
     "sub special status change",
     "updates when case reassign to another collector",
@@ -556,12 +557,13 @@ def convert_export_direct(
 ):
     """Standardize any-header input into the 51-header DRR.
 
-    When `apply_pl_xdays_filter` is True, rows matching the PL XDAYS Remark
-    or Status rules are dropped. When `apply_vismin_filter` is True, emoji
-    are stripped from the Remark column and rows matching the VISMIN Remark
-    phrase / Remark By / scoped-Status rules are dropped. Both filters can
-    combine; each returns a per-reason breakdown in the report. Mojibake
-    repair always runs. Otherwise the output is standardize-only.
+    Emoji are always stripped from the Remark column (after mojibake
+    repair, before any filter stage). When `apply_pl_xdays_filter` is True,
+    rows matching the PL XDAYS Remark or Status rules are dropped. When
+    `apply_vismin_filter` is True, rows matching the VISMIN Remark phrase /
+    Remark By / scoped-Status rules are dropped. Both filters can combine;
+    each returns a per-reason breakdown in the report. Mojibake repair
+    always runs. Otherwise the output is standardize-only.
 
     Returns (df_out, report) where report holds mapped/dropped lists,
     padded/ambiguous counts, samples and the filter removal breakdowns.
@@ -655,11 +657,11 @@ def convert_export_direct(
 
     df_out = pd.DataFrame(out_rows, columns=EXPECTED_HEADERS)
 
-    # VISMIN emoji cleaning: Remark column only, after mojibake repair,
-    # before any filter stage (matches the per-row loop ordering).
+    # Emoji cleaning (default on every run): Remark column only, after
+    # mojibake repair, before any filter stage.
     emoji_cleaned_count = 0
     emoji_cleaned_samples = []
-    if apply_vismin_filter and len(df_out) > 0 and "Remark" in df_out.columns:
+    if len(df_out) > 0 and "Remark" in df_out.columns:
         remark_col = EXPECTED_HEADERS.index("Remark")
         for pos, before in enumerate(df_out["Remark"].tolist()):
             if not isinstance(before, str):
@@ -917,14 +919,16 @@ apply_vismin = st.checkbox(
     "Apply VISMIN Filter",
     value=False,
     help=(
-        "Optional. Strips emoji from the Remark column and removes VISMIN "
-        "rows. Mojibake repair still runs. Leave off for standardize-only."
+        "Optional. Removes VISMIN rows. Emoji are always stripped from the "
+        "Remark column and mojibake repair always runs, with or without "
+        "this filter."
     ),
 )
 with st.expander("VISMIN Filter — rules"):
     st.markdown(
-        "**Emoji** — stripped from the `Remark` column only (`Debtor` and "
-        "all other columns keep emoji untouched)."
+        "**Emoji (always on)** — stripped from the `Remark` column on every "
+        "run, regardless of filters (`Debtor` and all other columns keep "
+        "emoji untouched)."
     )
     st.markdown(
         "**Remark** — row is removed when it contains any of:"
@@ -1085,11 +1089,10 @@ if uploaded_file:
                 f"{report.get('vismin_rows_removed_total', 0):,} row(s) removed by VISMIN "
                 f"({report.get('vismin_remark_removed', 0):,} by Remark, "
                 f"{report.get('vismin_remark_by_removed', 0):,} by Remark By, "
-                f"{report.get('vismin_status_removed', 0):,} by Status on Predictive rows). "
-                f"{report.get('emoji_cleaned_count', 0):,} Remark cell(s) cleaned of emoji."
+                f"{report.get('vismin_status_removed', 0):,} by Status on Predictive rows)."
             )
         else:
-            st.caption("VISMIN Filter is off — no rows were removed by VISMIN, emoji untouched.")
+            st.caption("VISMIN Filter is off — no rows were removed by VISMIN.")
 
         # ── 4b. Garbled characters before/after ──────────────────────────
         mojibake_samples = report.get("mojibake_samples", [])
