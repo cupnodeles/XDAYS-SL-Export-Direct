@@ -102,11 +102,13 @@ PL_XDAYS_STATUS_TO_REMOVE = [
 
 # ── VISMIN filter rules (optional, case-insensitive) ────────────────────────
 # Remark rows are dropped when the text *contains* a listed phrase. Remark By
-# rows are dropped on an exact whole-cell match. The Status rule is scoped to
-# Predictive Remark Type rows only: blank statuses and NEG VIA CALL statuses
-# other than the 3 kept values are dropped; non-Predictive rows pass the
-# Status stage untouched. (Emoji are stripped from the Remark column on
-# every run — see convert_export_direct — not only under VISMIN.)
+# rows are dropped on an exact whole-cell match. Blank Status rows are dropped
+# for every Remark Type (stage runs only when the input actually mapped a
+# Status column). The NEG VIA CALL Status rule is scoped to Predictive Remark
+# Type rows only: NEG VIA CALL statuses other than the 3 kept values are
+# dropped; non-Predictive rows pass that stage untouched. (Emoji are stripped
+# from the Remark column on every run — see convert_export_direct — not only
+# under VISMIN.)
 VISMIN_REMARK_PHRASES_TO_REMOVE = [
     "sub special status change",
     "updates when case reassign to another collector",
@@ -131,6 +133,19 @@ VISMIN_NEG_KEEP_CONTAINS = [
     "neg via call - no longer connected (nlc)",
     "neg via call - no such person (nsp)",
 ]
+# CC rows are identified solely by Account No. length (15 or 16 digits,
+# measured after clean_account_no normalization). When VISMIN is on, a
+# 15-digit CC account is padded to 16 digits and CC rows whose Status
+# exactly matches a listed value (strip + lowercase) are dropped.
+VISMIN_CC_ACCOUNT_LENGTHS = {15, 16}
+VISMIN_CC_STATUS_TO_REMOVE = {
+    "locked",
+    "confirmed",
+    "unlocked",
+    "abort",
+    "reactive",
+    "bp",
+}
 
 EXCEL_EPOCH = date(1899, 12, 30)
 
@@ -535,11 +550,24 @@ def vismin_remark_by_should_remove(val):
     return _norm_text(val) in VISMIN_REMARK_BY_TO_REMOVE
 
 
+def vismin_blank_status_should_remove(status_val):
+    """Drop a row when its Status is blank, for any Remark Type.
+
+    Blank means "" after strip/lowercase (None/NaN and whitespace-only
+    included) or the literal "(blanks)" label; applied only when the input
+    mapped a Status column (see convert_export_direct).
+    """
+    return _norm_text(status_val) in ("", "(blanks)")
+
+
 def vismin_status_should_remove(remark_type_val, status_val):
     """Drop a Predictive row with blank or non-kept NEG VIA CALL Status.
 
     Applies only when Remark Type contains "predictive" (case-insensitive);
-    non-Predictive rows are always kept by this stage.
+    non-Predictive rows are always kept by this stage. In
+    convert_export_direct, blank Predictive rows are already removed by the
+    earlier all-Remark-Types blank stage, so this stage effectively handles
+    the non-kept NEG VIA CALL values.
     """
     if VISMIN_STATUS_RULE_REMARK_TYPE not in _norm_text(remark_type_val):
         return False
@@ -549,6 +577,21 @@ def vismin_status_should_remove(remark_type_val, status_val):
     if "neg via call" in text:
         return not any(keep in text for keep in VISMIN_NEG_KEEP_CONTAINS)
     return False
+
+
+def is_vismin_cc_account(val):
+    """True when a cleaned Account No. is all digits, 15 or 16 long."""
+    if val is None:
+        return False
+    text = str(val).strip()
+    return bool(re.fullmatch(r"\d+", text)) and len(text) in VISMIN_CC_ACCOUNT_LENGTHS
+
+
+def vismin_cc_status_should_remove(account_val, status_val):
+    """Drop a CC row when its Status exactly matches a CC-listed value."""
+    return is_vismin_cc_account(account_val) and (
+        _norm_text(status_val) in VISMIN_CC_STATUS_TO_REMOVE
+    )
 
 
 # ── Core conversion ──────────────────────────────────────────────────────────
@@ -561,9 +604,11 @@ def convert_export_direct(
     repair, before any filter stage). When `apply_pl_xdays_filter` is True,
     rows matching the PL XDAYS Remark or Status rules are dropped. When
     `apply_vismin_filter` is True, rows matching the VISMIN Remark phrase /
-    Remark By / scoped-Status rules are dropped. Both filters can combine;
-    each returns a per-reason breakdown in the report. Mojibake repair
-    always runs. Otherwise the output is standardize-only.
+    Remark By / blank-Status (all Remark Types) / scoped-Status rules are
+    dropped, 15-digit CC accounts (Account No. 15/16 digits) are padded to
+    16 digits, and CC rows with a listed Status are dropped. Both filters
+    can combine; each returns a per-reason breakdown in the report.
+    Mojibake repair always runs. Otherwise the output is standardize-only.
 
     Returns (df_out, report) where report holds mapped/dropped lists,
     padded/ambiguous counts, samples and the filter removal breakdowns.
@@ -573,6 +618,8 @@ def convert_export_direct(
     out_rows = []
     padded_count = 0
     padded_samples = []
+    vismin_cc_padded_count = 0
+    vismin_cc_padded_samples = []
     ambiguous_count = 0
     ambiguous_samples = []
     mojibake_count = 0
@@ -588,6 +635,17 @@ def convert_export_direct(
             if std == "Account No.":
                 before = "" if raw is None else str(raw).strip()
                 cleaned, was_padded = clean_account_no(raw)
+                # VISMIN CC pad: 15-digit accounts -> 16 (prepend 0). Runs
+                # only under VISMIN; counted separately from the global
+                # 8-digit pad above (the two are mutually exclusive).
+                if apply_vismin_filter and re.fullmatch(r"\d{15}", cleaned):
+                    vismin_cc_padded_count += 1
+                    if len(vismin_cc_padded_samples) < 5:
+                        vismin_cc_padded_samples.append(
+                            {"row": row_num, "before": cleaned,
+                             "after": "0" + cleaned}
+                        )
+                    cleaned = "0" + cleaned
                 out[std] = cleaned
                 if was_padded:
                     padded_count += 1
@@ -696,8 +754,11 @@ def convert_export_direct(
 
     vismin_remark_removed = 0
     vismin_remark_by_removed = 0
+    vismin_blank_status_removed = 0
     vismin_status_removed = 0
     vismin_status_breakdown = {}
+    vismin_cc_status_removed = 0
+    vismin_cc_status_breakdown = {}
     if apply_vismin_filter and len(df_out) > 0:
         if "Remark" in df_out.columns:
             mask = df_out["Remark"].apply(vismin_remark_phrase_should_remove)
@@ -709,7 +770,19 @@ def convert_export_direct(
             vismin_remark_by_removed = int(mask.sum())
             df_out = df_out[~mask].copy()
 
-        if "Remark Type" in df_out.columns and "Status" in df_out.columns:
+        # Blank Status, all Remark Types. Runs before the Predictive Status
+        # stage so blanks are counted here, not in its breakdown. Skipped when
+        # the input mapped no Status column (every value would be "").
+        if "Status" in mapped and "Status" in df_out.columns:
+            mask = df_out["Status"].apply(vismin_blank_status_should_remove)
+            vismin_blank_status_removed = int(mask.sum())
+            df_out = df_out[~mask].copy()
+
+        if (
+            "Status" in mapped
+            and "Remark Type" in df_out.columns
+            and "Status" in df_out.columns
+        ):
             mask = df_out.apply(
                 lambda r: vismin_status_should_remove(r["Remark Type"], r["Status"]),
                 axis=1,
@@ -721,6 +794,30 @@ def convert_export_direct(
                     vismin_status_breakdown.get(label, 0) + 1
                 )
             vismin_status_removed = int(mask.sum())
+            df_out = df_out[~mask].copy()
+
+        # CC Status, last VISMIN stage so earlier-stage counts keep their
+        # attribution. CC = Account No. 15/16 digits (15s already padded
+        # to 16 above). Skipped when no Status column was mapped.
+        if (
+            len(df_out) > 0
+            and "Status" in mapped
+            and "Account No." in df_out.columns
+            and "Status" in df_out.columns
+        ):
+            mask = df_out.apply(
+                lambda r: vismin_cc_status_should_remove(
+                    r["Account No."], r["Status"]
+                ),
+                axis=1,
+            )
+            status_keys = df_out["Status"].apply(_norm_text)
+            for key in status_keys[mask]:
+                label = key if key != "" else "(blanks)"
+                vismin_cc_status_breakdown[label] = (
+                    vismin_cc_status_breakdown.get(label, 0) + 1
+                )
+            vismin_cc_status_removed = int(mask.sum())
             df_out = df_out[~mask].copy()
 
     df_out = df_out.reset_index(drop=True)
@@ -746,15 +843,23 @@ def convert_export_direct(
         "emoji_cleaned_samples": emoji_cleaned_samples,
         "vismin_remark_removed": vismin_remark_removed,
         "vismin_remark_by_removed": vismin_remark_by_removed,
+        "vismin_blank_status_removed": vismin_blank_status_removed,
         "vismin_status_removed": vismin_status_removed,
         "vismin_status_breakdown": vismin_status_breakdown,
+        "vismin_cc_padded_count": vismin_cc_padded_count,
+        "vismin_cc_padded_samples": vismin_cc_padded_samples,
+        "vismin_cc_status_removed": vismin_cc_status_removed,
+        "vismin_cc_status_breakdown": vismin_cc_status_breakdown,
         "vismin_rows_removed_total": (
-            vismin_remark_removed + vismin_remark_by_removed + vismin_status_removed
+            vismin_remark_removed + vismin_remark_by_removed
+            + vismin_blank_status_removed + vismin_status_removed
+            + vismin_cc_status_removed
         ),
         "rows_removed_total_all": (
             remark_removed + status_removed
             + vismin_remark_removed + vismin_remark_by_removed
-            + vismin_status_removed
+            + vismin_blank_status_removed + vismin_status_removed
+            + vismin_cc_status_removed
         ),
     }
     return df_out, report
@@ -939,12 +1044,25 @@ with st.expander("VISMIN Filter — rules"):
         f"\n{', '.join(f'`{s}`' for s in sorted(VISMIN_REMARK_BY_TO_REMOVE))}"
     )
     st.markdown(
+        "**Status (blank, all rows)** — row is removed when Status is blank "
+        "(empty, whitespace-only, or `(blanks)`), whatever the Remark Type. "
+        "Skipped when the uploaded file has no Status column mapped."
+    )
+    st.markdown(
         "**Status (Predictive rows only)** — when Remark Type contains "
         f"`{VISMIN_STATUS_RULE_REMARK_TYPE}`, row is removed when Status is "
-        "blank or a NEG VIA CALL other than:"
+        "a NEG VIA CALL other than:"
         f"\n{', '.join(f'`{s}`' for s in VISMIN_NEG_KEEP_CONTAINS)}"
         "\nNon-Predictive rows are not removed by this Status rule, and all "
         "Remark Types are otherwise retained."
+    )
+    st.markdown(
+        "**CC rows (Account No. 15/16 digits)** — a row is CC when its "
+        "cleaned Account No. is 15 or 16 digits. 15-digit CC accounts are "
+        "padded to 16 digits (prepend `0`). A CC row is removed when its "
+        "Status exactly matches any of:"
+        f"\n{', '.join(f'`{s.upper()}`' for s in sorted(VISMIN_CC_STATUS_TO_REMOVE))}"
+        "\nDates on CC rows follow the Step-2 date order like all other rows."
     )
 st.markdown("---")
 
@@ -1015,7 +1133,7 @@ if uploaded_file:
             )
 
         st.success("✅ Standardization complete.")
-        m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+        m1, m2, m3, m4, m5, m6, m7, m8 = st.columns(8)
         m1.metric("Final Rows", f"{report['rows_out']:,}")
         m2.metric("Garbled fixed", f"{report.get('mojibake_count', 0):,}")
         m3.metric("Account No. padded", f"{report['padded_count']:,}")
@@ -1023,6 +1141,7 @@ if uploaded_file:
         m5.metric("Rows removed (PL XDAYS)", f"{report.get('rows_removed_total', 0):,}")
         m6.metric("Rows removed (VISMIN)", f"{report.get('vismin_rows_removed_total', 0):,}")
         m7.metric("Emojis cleaned (Remark)", f"{report.get('emoji_cleaned_count', 0):,}")
+        m8.metric("CC padded (15→16)", f"{report.get('vismin_cc_padded_count', 0):,}")
         if report["padded_samples"]:
             first = report["padded_samples"][0]
             st.caption(
@@ -1064,6 +1183,8 @@ if uploaded_file:
                  "removed": report.get("vismin_remark_removed", 0)},
                 {"reason": "Remark By", "rule": "matches VISMIN_REMARK_BY_TO_REMOVE",
                  "removed": report.get("vismin_remark_by_removed", 0)},
+                {"reason": "Status (blank, all rows)", "rule": "(blanks)",
+                 "removed": report.get("vismin_blank_status_removed", 0)},
             ]
             status_entries = sorted(
                 report.get("vismin_status_breakdown", {}).items(),
@@ -1078,7 +1199,15 @@ if uploaded_file:
             else:
                 breakdown_rows.append(
                     {"reason": "Status (Predictive rows only)",
-                     "rule": "(blank / other NEG VIA CALL)", "removed": 0}
+                     "rule": "(other NEG VIA CALL)", "removed": 0}
+                )
+            for status, count in sorted(
+                report.get("vismin_cc_status_breakdown", {}).items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            ):
+                breakdown_rows.append(
+                    {"reason": "Status (CC accounts only)",
+                     "rule": status, "removed": count}
                 )
             st.dataframe(
                 pd.DataFrame(breakdown_rows)[["reason", "rule", "removed"]],
@@ -1089,7 +1218,10 @@ if uploaded_file:
                 f"{report.get('vismin_rows_removed_total', 0):,} row(s) removed by VISMIN "
                 f"({report.get('vismin_remark_removed', 0):,} by Remark, "
                 f"{report.get('vismin_remark_by_removed', 0):,} by Remark By, "
-                f"{report.get('vismin_status_removed', 0):,} by Status on Predictive rows)."
+                f"{report.get('vismin_blank_status_removed', 0):,} by blank Status (all rows), "
+                f"{report.get('vismin_status_removed', 0):,} by Status on Predictive rows, "
+                f"{report.get('vismin_cc_status_removed', 0):,} by Status on CC rows). "
+                f"{report.get('vismin_cc_padded_count', 0):,} CC account(s) padded 15→16 digits."
             )
         else:
             st.caption("VISMIN Filter is off — no rows were removed by VISMIN.")
